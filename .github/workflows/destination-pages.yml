@@ -1,0 +1,104 @@
+name: Deploy Noticeboard Creator to Starfall Works
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['index.html', 'app.js', 'paper-textures.js', 'LICENSE', '.github/workflows/destination-pages.yml']
+  push:
+    branches: [main]
+    paths: ['index.html', 'app.js', 'paper-textures.js', 'LICENSE']
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Upload validated assets (unchecked = validate only)
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: noticeboardcreator-starfall-pages-production
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.stage.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stage the public static application only
+        id: stage
+        run: |
+          set -euo pipefail
+          files=(index.html app.js paper-textures.js LICENSE)
+          for file in "${files[@]}"; do
+            test -s "$file"
+            test ! -L "$file"
+          done
+          grep -qi 'Noticeboard Creator' index.html
+          grep -Fq 'src="paper-textures.js"' index.html
+          grep -Fq 'src="app.js"' index.html
+          node --check app.js
+          node --check paper-textures.js
+          mkdir -p "$RUNNER_TEMP/pages-assets"
+          cp "${files[@]}" "$RUNNER_TEMP/pages-assets/"
+          test "$(find "$RUNNER_TEMP/pages-assets" -type f | wc -l)" -eq 4
+          test -z "$(find "$RUNNER_TEMP/pages-assets" -type f -size +26214400c -print -quit)"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: noticeboardcreator-public
+          path: ${{ runner.temp }}/pages-assets/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 59ddd209a9236f7a0176a215cdaff393
+      PROJECT: noticeboardcreator-next
+      SOURCE_SHA: ${{ needs.validate.outputs.sha }}
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned Wrangler in isolated directory
+        run: npm install --prefix "$RUNNER_TEMP/pages-cli" --no-audit --no-fund wrangler@4.98.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: noticeboardcreator-public
+          path: ${{ runner.temp }}/pages-assets
+      - name: Verify destination and upload
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.STARFALL_PAGES_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo 'Destination Pages token missing'; exit 1; }
+          test "$CLOUDFLARE_ACCOUNT_ID" = '59ddd209a9236f7a0176a215cdaff393'
+          test "$PROJECT" = 'noticeboardcreator-next'
+          test -f "$RUNNER_TEMP/pages-assets/index.html"
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+          curl --silent --show-error --fail --max-time 30 \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --output "$response" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PROJECT"
+          jq -e --arg name "$PROJECT" '
+            .success == true and .result.name == $name
+            and .result.production_branch == "main" and .result.source == null
+            and ((.result.domains // []) | all(. == "noticeboardcreator-next.pages.dev" or . == "noticeboardcreator.starfallworks.com"))
+          ' "$response" >/dev/null || { echo 'Destination project, branch, source or domains mismatch; refusing deployment'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/pages-upload"
+          cd "$RUNNER_TEMP/pages-upload"
+          CI=true "$RUNNER_TEMP/pages-cli/node_modules/.bin/wrangler" pages deploy "$RUNNER_TEMP/pages-assets" \
+            --project-name="$PROJECT" --branch=main --commit-hash="$SOURCE_SHA"
